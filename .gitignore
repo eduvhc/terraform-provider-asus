@@ -1,0 +1,5 @@
+/bin/
+/.terraform/
+*.tfplan
+*.tfstate
+*.tfstate.*
