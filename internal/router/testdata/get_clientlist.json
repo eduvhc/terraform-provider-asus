@@ -1,0 +1,12 @@
+{"get_clientlist":{
+ "BC:24:11:00:00:01": {"mac": "BC:24:11:00:00:01", "ip": "192.168.50.201", "name": "Proxmox Server Solutions GmbH", "nickName": "", "vendor": "Proxmox Server Solutions GmbH", "isOnline": "1", "isWL": "0"},
+ "6A:89:7F:00:00:02": {"mac": "6A:89:7F:00:00:02", "ip": "192.168.50.202", "name": "iPhone", "nickName": "Phone one", "vendor": "Apple, Inc.", "isOnline": "1", "isWL": "2"},
+ "98:03:8E:00:00:03": {"mac": "98:03:8E:00:00:03", "ip": "192.168.50.203", "name": "D100C", "nickName": "Tapo D100C", "vendor": "TP-Link Systems Inc.", "isOnline": "1", "isWL": "1"},
+ "5C:9B:A6:00:00:04": {"mac": "5C:9B:A6:00:00:04", "ip": "192.168.50.204", "name": "Laptop-ONE", "nickName": "", "vendor": "Apple, Inc.", "isOnline": "0", "isWL": "2"},
+ "46:D1:F5:00:00:05": {"mac": "46:D1:F5:00:00:05", "ip": "192.168.50.205", "name": "iPad", "nickName": "", "vendor": "Apple, Inc.", "isOnline": "1", "isWL": "2"},
+ "7E:AE:5A:00:00:06": {"mac": "7E:AE:5A:00:00:06", "ip": "192.168.50.206", "name": "phone-two", "nickName": "Phone two", "vendor": "", "isOnline": "0", "isWL": "0"},
+ "8C:53:E6:00:00:07": {"mac": "8C:53:E6:00:00:07", "ip": "192.168.50.207", "name": "", "nickName": "", "vendor": "android-dhcp-12", "isOnline": "0", "isWL": "1"},
+ "3E:B6:2A:00:00:08": {"mac": "3E:B6:2A:00:00:08", "ip": "192.168.50.208", "name": "android-dhcp-12", "nickName": "", "vendor": "", "isOnline": "0", "isWL": "2"},
+ "maclist": ["BC:24:11:00:00:01", "6A:89:7F:00:00:02", "98:03:8E:00:00:03", "5C:9B:A6:00:00:04", "46:D1:F5:00:00:05", "7E:AE:5A:00:00:06", "8C:53:E6:00:00:07", "3E:B6:2A:00:00:08"],
+ "ClientAPILevel": "1"
+}}

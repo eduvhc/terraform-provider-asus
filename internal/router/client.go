@@ -1,4 +1,4 @@
-package main
+package router
 
 import (
 	"bytes"
@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
-	"encoding/binary"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,24 +35,25 @@ const (
 
 var errSessionExpired = errors.New("the router session expired")
 
-type reservation struct {
+type Reservation struct {
 	Name, MAC, IP, DNS string
 }
 
-type router struct {
+type Router struct {
 	base, user, password string
 	client               *http.Client
 	signedIn             bool
+	session              sync.Mutex
 }
 
-func newRouter(base, user, password string) *router {
+func New(base, user, password string) *Router {
 	jar, _ := cookiejar.New(nil)
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	return &router{base: strings.TrimRight(base, "/"), user: user, password: password,
+	return &Router{base: strings.TrimRight(base, "/"), user: user, password: password,
 		client: &http.Client{Timeout: 150 * time.Second, Transport: transport, Jar: jar}}
 }
 
-func (r *router) send(ctx context.Context, method, path string, body []byte, contentType, referer string) (string, error) {
+func (r *Router) send(ctx context.Context, method, path string, body []byte, contentType, referer string) (string, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -95,13 +97,13 @@ func randomString(length int) (string, error) {
 	return string(out), nil
 }
 
-func (r *router) reset() {
+func (r *Router) reset() {
 	jar, _ := cookiejar.New(nil)
 	r.client.Jar = jar
 	r.signedIn = false
 }
 
-func (r *router) signIn(ctx context.Context) error {
+func (r *Router) signIn(ctx context.Context) error {
 	if r.signedIn {
 		return nil
 	}
@@ -163,7 +165,7 @@ func (r *router) signIn(ctx context.Context) error {
 	return fmt.Errorf("the router refused the sign-in of %s", r.user)
 }
 
-func (r *router) hasSessionCookie() bool {
+func (r *Router) hasSessionCookie() bool {
 	baseURL, err := url.Parse(r.base)
 	if err != nil {
 		return false
@@ -176,14 +178,33 @@ func (r *router) hasSessionCookie() bool {
 	return false
 }
 
-func (r *router) signOut(ctx context.Context) {
+func (r *Router) signOut(ctx context.Context) {
 	if r.signedIn {
 		_, _ = r.send(ctx, http.MethodGet, "/Logout.asp", nil, "", "/index.asp")
 	}
 	r.reset()
 }
 
-func (r *router) withSession(ctx context.Context, action func() error) error {
+func (r *Router) Pin(fingerprint string) {
+	want := strings.ToLower(strings.ReplaceAll(fingerprint, ":", ""))
+	r.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("the router presented no certificate")
+			}
+			sum := sha256.Sum256(raw[0])
+			if got := hex.EncodeToString(sum[:]); got != want {
+				return fmt.Errorf("the router presented a certificate with fingerprint %s, not the pinned %s", got, want)
+			}
+			return nil
+		},
+	}
+}
+
+func (r *Router) WithSession(ctx context.Context, action func() error) error {
+	r.session.Lock()
+	defer r.session.Unlock()
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		if err = r.signIn(ctx); err != nil {
@@ -206,7 +227,7 @@ func loginRedirect(body string) bool {
 	return strings.HasPrefix(trimmed, "<") && strings.Contains(trimmed, "Main_Login.asp")
 }
 
-func (r *router) nvramASCII(ctx context.Context, key string) (string, error) {
+func (r *Router) nvramASCII(ctx context.Context, key string) (string, error) {
 	hook := fmt.Sprintf("nvram_char_to_ascii(%s,%s)", key, key)
 	body, err := r.send(ctx, http.MethodGet, "/appGet.cgi?"+url.Values{"hook": {hook}}.Encode(), nil, "", "/Advanced_DHCP_Content.asp")
 	if err != nil {
@@ -223,18 +244,52 @@ func (r *router) nvramASCII(ctx context.Context, key string) (string, error) {
 	if !found {
 		return "", fmt.Errorf("the router did not return %s; its sign-in may have expired", key)
 	}
-	decoded, err := url.PathUnescape(raw)
+	Decoded, err := url.PathUnescape(raw)
 	if err != nil {
 		return "", fmt.Errorf("the router returned an unreadable %s: %w", key, err)
 	}
-	return decoded, nil
+	return Decoded, nil
 }
 
-func parse(raw string) ([]reservation, error) {
+func (r *Router) nvramASCIIMany(ctx context.Context, keys []string) (map[string]string, error) {
+	hooks := make([]string, len(keys))
+	for i, key := range keys {
+		hooks[i] = fmt.Sprintf("nvram_char_to_ascii(%s,%s)", key, key)
+	}
+	body, err := r.send(ctx, http.MethodGet, "/appGet.cgi?"+url.Values{"hook": {strings.Join(hooks, ";")}}.Encode(), nil, "", "/Advanced_DHCP_Content.asp")
+	if err != nil {
+		return nil, err
+	}
+	if loginRedirect(body) {
+		return nil, errSessionExpired
+	}
+	var answer map[string]string
+	if err := json.Unmarshal([]byte(body), &answer); err != nil {
+		return nil, fmt.Errorf("the router's answer for %s was not JSON: %w", strings.Join(keys, ","), err)
+	}
+	if len(answer) == 0 {
+		return nil, errSessionExpired
+	}
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		raw, found := answer[key]
+		if !found {
+			return nil, fmt.Errorf("the router did not return %s", key)
+		}
+		Decoded, err := url.PathUnescape(raw)
+		if err != nil {
+			return nil, fmt.Errorf("the router returned an unreadable %s: %w", key, err)
+		}
+		values[key] = Decoded
+	}
+	return values, nil
+}
+
+func parse(raw string) ([]Reservation, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	var list []reservation
+	var list []Reservation
 	for _, chunk := range strings.Split(raw, "<") {
 		if chunk == "" {
 			continue
@@ -243,7 +298,7 @@ func parse(raw string) ([]reservation, error) {
 		if len(fields) < 2 {
 			return nil, fmt.Errorf("the router returned an unreadable reservation %q", chunk)
 		}
-		entry := reservation{MAC: strings.ToUpper(fields[0]), IP: fields[1]}
+		entry := Reservation{MAC: strings.ToUpper(fields[0]), IP: fields[1]}
 		if len(fields) > 2 {
 			entry.DNS = fields[2]
 		}
@@ -261,7 +316,7 @@ func parse(raw string) ([]reservation, error) {
 	return list, nil
 }
 
-func render(list []reservation) string {
+func render(list []Reservation) string {
 	var out strings.Builder
 	for _, entry := range list {
 		fmt.Fprintf(&out, "<%s>%s>%s>%s", entry.MAC, entry.IP, entry.DNS, entry.Name)
@@ -269,7 +324,7 @@ func render(list []reservation) string {
 	return out.String()
 }
 
-func (r *router) readList(ctx context.Context) ([]reservation, error) {
+func (r *Router) readList(ctx context.Context) ([]Reservation, error) {
 	raw, err := r.nvramASCII(ctx, "dhcp_staticlist")
 	if err != nil {
 		return nil, err
@@ -277,9 +332,9 @@ func (r *router) readList(ctx context.Context) ([]reservation, error) {
 	return parse(raw)
 }
 
-func (r *router) list(ctx context.Context) ([]reservation, error) {
-	var got []reservation
-	err := r.withSession(ctx, func() error {
+func (r *Router) Reservations(ctx context.Context) ([]Reservation, error) {
+	var got []Reservation
+	err := r.WithSession(ctx, func() error {
 		var err error
 		got, err = r.readList(ctx)
 		return err
@@ -287,8 +342,8 @@ func (r *router) list(ctx context.Context) ([]reservation, error) {
 	return got, err
 }
 
-func (r *router) waitForList(ctx context.Context, want []reservation) error {
-	order := func(a, b reservation) int { return strings.Compare(a.MAC, b.MAC) }
+func (r *Router) waitForList(ctx context.Context, want []Reservation) error {
+	order := func(a, b Reservation) int { return strings.Compare(a.MAC, b.MAC) }
 	expected := slices.Clone(want)
 	slices.SortFunc(expected, order)
 	last := "the router did not answer"
@@ -318,77 +373,36 @@ func (r *router) waitForList(ctx context.Context, want []reservation) error {
 	return fmt.Errorf("after the apply %s, not %q", last, render(expected))
 }
 
-func (r *router) replace(ctx context.Context, want []reservation) error {
-	payload, err := json.Marshal(map[string]string{
+func (r *Router) postApply(ctx context.Context, payload map[string]string) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	body, err := r.send(ctx, http.MethodPost, "/applyapp.cgi", []byte(url.QueryEscape(string(raw))), "application/x-www-form-urlencoded", "/Advanced_DHCP_Content.asp")
+	if err != nil {
+		return err
+	}
+	if loginRedirect(body) {
+		return errSessionExpired
+	}
+	var answer map[string]string
+	if err := json.Unmarshal([]byte(body), &answer); err != nil {
+		return fmt.Errorf("the router did not accept the change: %w", err)
+	}
+	return nil
+}
+
+func (r *Router) Replace(ctx context.Context, want []Reservation) error {
+	payload := map[string]string{
 		"action_mode":     "apply",
 		"dhcp_static_x":   "1",
 		"dhcp_staticlist": render(want),
 		"rc_service":      "restart_dnsmasq",
-	})
-	if err != nil {
-		return err
 	}
-	return r.withSession(ctx, func() error {
-		body, err := r.send(ctx, http.MethodPost, "/applyapp.cgi", []byte(url.QueryEscape(string(payload))), "application/x-www-form-urlencoded", "/Advanced_DHCP_Content.asp")
-		if err != nil {
+	return r.WithSession(ctx, func() error {
+		if err := r.postApply(ctx, payload); err != nil {
 			return err
-		}
-		if loginRedirect(body) {
-			return errSessionExpired
-		}
-		var answer map[string]string
-		if err := json.Unmarshal([]byte(body), &answer); err != nil {
-			return fmt.Errorf("the router did not accept the reservation change: %w", err)
 		}
 		return r.waitForList(ctx, want)
 	})
-}
-
-func usableAddress(prefix netip.Prefix, addr netip.Addr) bool {
-	if !addr.Is4() || !prefix.Contains(addr) {
-		return false
-	}
-	masked := prefix.Masked()
-	first := masked.Addr().As4()
-	start := binary.BigEndian.Uint32(first[:])
-	bits := masked.Bits()
-	var mask uint32
-	if bits > 0 {
-		mask = ^uint32(0) << (32 - bits)
-	}
-	last := start | ^mask
-	lastAddr := netip.AddrFrom4([4]byte{byte(last >> 24), byte(last >> 16), byte(last >> 8), byte(last)})
-	return addr != masked.Addr() && addr != lastAddr
-}
-
-func validate(prefix netip.Prefix, list []reservation) []string {
-	var problems []string
-	if len(list) > maxReservations {
-		problems = append(problems, fmt.Sprintf("%d reservations: the router allows at most %d", len(list), maxReservations))
-	}
-	macs, ips := map[string]bool{}, map[string]bool{}
-	for _, entry := range list {
-		ip, ipErr := netip.ParseAddr(entry.IP)
-		dnsErr := error(nil)
-		if entry.DNS != "" {
-			dns, err := netip.ParseAddr(entry.DNS)
-			if err != nil || !dns.Is4() {
-				dnsErr = errors.New("not an IPv4 address")
-			}
-		}
-		switch {
-		case !namePattern.MatchString(entry.Name):
-			problems = append(problems, fmt.Sprintf("%q: a name is letters, digits, underscores or dashes, at least 2 and at most 32, starting with a letter or digit", entry.Name))
-		case !macPattern.MatchString(entry.MAC):
-			problems = append(problems, fmt.Sprintf("%s: %q is not an upper-case MAC like AA:BB:CC:DD:EE:FF", entry.Name, entry.MAC))
-		case ipErr != nil || !usableAddress(prefix, ip):
-			problems = append(problems, fmt.Sprintf("%s: %q is not a usable host address in the LAN subnet %s", entry.Name, entry.IP, prefix))
-		case dnsErr != nil:
-			problems = append(problems, fmt.Sprintf("%s: %q is not an IPv4 DNS server", entry.Name, entry.DNS))
-		case macs[entry.MAC] || ips[entry.IP]:
-			problems = append(problems, fmt.Sprintf("%s: %s or %s is reserved twice", entry.Name, entry.MAC, entry.IP))
-		}
-		macs[entry.MAC], ips[entry.IP] = true, true
-	}
-	return problems
 }

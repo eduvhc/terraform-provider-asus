@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/eduvhc/terraform-provider-asus/internal/router"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
@@ -48,20 +51,20 @@ func (k *reservations) Configure(_ context.Context, request resource.ConfigureRe
 	k.lan, _ = request.ProviderData.(*lan)
 }
 
-func (m reservationsModel) list() []reservation {
-	list := make([]reservation, 0, len(m.Reservations))
+func (m reservationsModel) list() []router.Reservation {
+	list := make([]router.Reservation, 0, len(m.Reservations))
 	for name, entry := range m.Reservations {
 		dns := entry.DNS.ValueString()
 		if entry.DNS.IsUnknown() || entry.DNS.IsNull() {
 			dns = ""
 		}
-		list = append(list, reservation{Name: name, MAC: entry.MAC.ValueString(), IP: entry.IP.ValueString(), DNS: dns})
+		list = append(list, router.Reservation{Name: name, MAC: entry.MAC.ValueString(), IP: entry.IP.ValueString(), DNS: dns})
 	}
-	slices.SortFunc(list, func(a, b reservation) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(list, func(a, b router.Reservation) int { return strings.Compare(a.Name, b.Name) })
 	return list
 }
 
-func modelOf(list []reservation) reservationsModel {
+func modelOf(list []router.Reservation) reservationsModel {
 	model := reservationsModel{Reservations: map[string]entryModel{}}
 	for _, entry := range list {
 		name := entry.Name
@@ -91,9 +94,35 @@ func (k *reservations) ModifyPlan(ctx context.Context, request resource.ModifyPl
 			return
 		}
 	}
-	for _, problem := range validate(k.lan.network, model.list()) {
+	for _, problem := range router.Validate(k.lan.network, model.list()) {
 		answer.Diagnostics.AddError("Invalid reservation", problem)
 	}
+	if request.State.Raw.IsNull() {
+		return
+	}
+	var prior reservationsModel
+	answer.Diagnostics.Append(request.State.Get(ctx, &prior)...)
+	if answer.Diagnostics.HasError() {
+		return
+	}
+	if gone := router.Removals(prior.list(), model.list()); int64(len(gone)) > k.lan.maxRemovals {
+		answer.Diagnostics.AddError("Too many removals", k.refusal(gone))
+	}
+}
+
+func (k *reservations) refusal(gone []router.Reservation) string {
+	return fmt.Sprintf("%d reservations would be removed from the router, and max_removals is %d: %s. Declare them in dhcp.yml, or raise max_removals for this apply.", len(gone), k.lan.maxRemovals, router.Describe(gone))
+}
+
+func (k *reservations) guard(ctx context.Context, want []router.Reservation) error {
+	gone, err := k.lan.device.Removing(ctx, want)
+	if err != nil {
+		return err
+	}
+	if int64(len(gone)) > k.lan.maxRemovals {
+		return errors.New(k.refusal(gone))
+	}
+	return nil
 }
 
 func (k *reservations) write(ctx context.Context, plan resource.CreateRequest, state *resource.CreateResponse) {
@@ -102,7 +131,11 @@ func (k *reservations) write(ctx context.Context, plan resource.CreateRequest, s
 	if state.Diagnostics.HasError() {
 		return
 	}
-	if err := k.lan.router.replace(ctx, model.list()); err != nil {
+	if err := k.guard(ctx, model.list()); err != nil {
+		state.Diagnostics.AddError("Could not set the reservations", err.Error())
+		return
+	}
+	if err := k.lan.device.Replace(ctx, model.list()); err != nil {
 		state.Diagnostics.AddError("Could not set the reservations", err.Error())
 		return
 	}
@@ -119,7 +152,11 @@ func (k *reservations) Update(ctx context.Context, request resource.UpdateReques
 	if answer.Diagnostics.HasError() {
 		return
 	}
-	if err := k.lan.router.replace(ctx, model.list()); err != nil {
+	if err := k.guard(ctx, model.list()); err != nil {
+		answer.Diagnostics.AddError("Could not set the reservations", err.Error())
+		return
+	}
+	if err := k.lan.device.Replace(ctx, model.list()); err != nil {
 		answer.Diagnostics.AddError("Could not set the reservations", err.Error())
 		return
 	}
@@ -127,7 +164,7 @@ func (k *reservations) Update(ctx context.Context, request resource.UpdateReques
 }
 
 func (k *reservations) Read(ctx context.Context, _ resource.ReadRequest, answer *resource.ReadResponse) {
-	list, err := k.lan.router.list(ctx)
+	list, err := k.lan.device.Reservations(ctx)
 	if err != nil {
 		answer.Diagnostics.AddError("Could not read the reservations", err.Error())
 		return
